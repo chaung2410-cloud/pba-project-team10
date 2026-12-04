@@ -13,9 +13,31 @@ THRESH <- 7.25            # a state "crosses" when its highest wage in effect go
 BORDER <- c("PA", "KY")   # control-type states dropped for bordering treated states
 
 jobsat_file <- "data/raw/flourishingStateYear.csv"
-mw_file     <- "data/raw/mw_state_annual.xlsx"
+mw_file <- "data/raw/mw_state_annual.xlsx"
+
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+
+if (!file.exists(jobsat_file)) {
+  download.file(
+    "https://huggingface.co/datasets/siacus/flourishing/resolve/main/flourishingStateYear.csv",
+    destfile = jobsat_file,
+    mode = "wb"
+  )
+}
+
+if (!file.exists(mw_file)) {
+  wage_zip <- tempfile(fileext = ".zip")
+  download.file(
+    "https://github.com/benzipperer/historicalminwage/releases/download/v1.4.0/mw_state_excel.zip",
+    destfile = wage_zip,
+    mode = "wb"
+  )
+  unzip(wage_zip, files = "mw_state_annual.xlsx", exdir = "data/raw")
+  unlink(wage_zip)
+}
+
 stopifnot(file.exists(jobsat_file), file.exists(mw_file))
-dir.create("data/clean", showWarnings = FALSE, recursive = TRUE)
+dir.create("data/clean", recursive = TRUE, showWarnings = FALSE)
 
 # ---- 1. Outcome: keep only job satisfaction ----------------
 jobsat <- read_csv(jobsat_file, show_col_types = FALSE) |>
@@ -203,7 +225,9 @@ tw <- pick("TWFE"); cs <- pick("Callaway-Sant'Anna")
 out <- tibble(
   ` `   = c("TWFE estimate", "  95% CI (clustered by state)", "Callaway-Sant'Anna estimate", "  95% CI (bootstrap)",
             "Observations (state-years)", "Control states", "Treated states (TWFE / C-S)"),
-  A: all years   = NA_character_, B: before COVID (to 2019) = NA_character_, C: without 2020 = NA_character_)
+  `A: all years` = NA_character_,
+  `B: before COVID (to 2019)` = NA_character_,
+  `C: without 2020` = NA_character_)
 for (k in seq_len(nrow(tw))) {
   out[[k + 1]] <- c(f3(tw$est[k]), ci(tw$lo[k], tw$hi[k]), f3(cs$est[k]), ci(cs$lo[k], cs$hi[k]),
                     as.character(tw$n_obs[k]), as.character(tw$n_control[k]),
@@ -224,3 +248,5 @@ write_csv(notes, "output/numbers_for_writeup.csv")
 print(notes)
 pre <- bind_rows(es_rows) |> filter(sample == sample_label[["A"]], e < 0) |> arrange(estimator, e)
 cat("\nPre-period estimates, sample A (check of parallel trends):\n"); print(as.data.frame(pre), row.names = FALSE)
+
+
