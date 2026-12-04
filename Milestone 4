@@ -1,0 +1,226 @@
+# ============================================================
+# 01_data_prep.R
+# Raw files -> one clean state-year panel (data/clean/panel.csv)
+# Run from the repo root:  Rscript code/01_data_prep.R
+# Needs: dplyr, readr, readxl
+# ============================================================
+library(dplyr)
+library(readr)
+library(readxl)
+
+# ---- Settings ----------------------------------------------
+THRESH <- 7.25            # a state "crosses" when its highest wage in effect goes above this
+BORDER <- c("PA", "KY")   # control-type states dropped for bordering treated states
+
+jobsat_file <- "data/raw/flourishingStateYear.csv"
+mw_file     <- "data/raw/mw_state_annual.xlsx"
+stopifnot(file.exists(jobsat_file), file.exists(mw_file))
+dir.create("data/clean", showWarnings = FALSE, recursive = TRUE)
+
+# ---- 1. Outcome: keep only job satisfaction ----------------
+jobsat <- read_csv(jobsat_file, show_col_types = FALSE) |>
+  filter(variable == "jobsat") |>
+  select(-variable) |>
+  rename(Year = year) |>
+  mutate(FIPS = as.integer(FIPS))
+
+# ---- 2. Minimum wage: tidy names ---------------------------
+mw <- read_excel(mw_file) |>
+  transmute(FIPS   = as.integer(`State FIPS Code`),
+            state  = Name,
+            abbr   = `State Abbreviation`,
+            Year   = as.integer(Year),
+            mw_min = round(`Annual State Minimum`, 2),
+            mw_avg = round(`Annual State Average`, 2),
+            mw_max = round(`Annual State Maximum`, 2))
+
+# ---- 3. Define groups (2011-2022) --------------------------
+w <- filter(mw, Year >= 2011, Year <= 2022)
+
+groups <- w |>
+  group_by(abbr, state, FIPS) |>
+  summarise(wage_2011        = mw_max[Year == 2011],
+            first_cross_year = suppressWarnings(min(Year[mw_max > THRESH])),
+            .groups = "drop") |>
+  mutate(first_cross_year = ifelse(is.finite(first_cross_year), first_cross_year, NA_integer_),
+         group = case_when(
+           abbr %in% BORDER         ~ "flagged_border",         # dropped
+           wage_2011 > THRESH       ~ "flagged_already_above",  # dropped: no clean crossing
+           !is.na(first_cross_year) ~ "treated",
+           TRUE                     ~ "control")) |>
+  arrange(group, abbr)
+
+print(count(groups, group))
+write_csv(groups, "data/clean/groups.csv")
+
+# ---- 4. State-year panel: controls + treated, with outcome --
+panel <- w |>
+  inner_join(select(groups, abbr, group, first_cross_year), by = "abbr") |>
+  filter(group %in% c("control", "treated")) |>
+  mutate(treated = as.integer(group == "treated"),
+         post    = as.integer(treated == 1 & Year >= first_cross_year),
+         cohort  = ifelse(treated == 1, as.character(first_cross_year), "Never")) |>
+  left_join(jobsat, by = c("FIPS", "Year")) |>
+  arrange(Year, FIPS)
+
+write_csv(panel, "data/clean/panel.csv")
+message("Wrote data/clean/panel.csv (", nrow(panel), " rows) and data/clean/groups.csv")
+
+# ============================================================
+# 02_headline_table.R
+# Headline table: effect of a state's minimum wage going above
+# $7.25 on the job satisfaction score (difference-in-differences).
+# Run from the repo root after 01_data_prep.R:
+#   Rscript code/02_headline_table.R
+# Needs: dplyr, tidyr, readr, tibble, sandwich, lmtest
+# ============================================================
+library(dplyr)
+library(tidyr)
+library(readr)
+library(tibble)
+library(sandwich)
+library(lmtest)
+
+# ---- Settings ----------------------------------------------
+MIN_TWEETS <- 10000   # keep state-years with at least this many valid tweets
+FIRST_YEAR <- 2013    # 2011-2012 are almost all missing or very thin
+EV_MIN <- -4; EV_MAX <- 6   # event-study window (years since first year above $7.25)
+BOOT_REPS <- 500      # bootstrap draws (resample states within cohort / controls)
+SEED <- 123
+
+stopifnot(file.exists("data/clean/panel.csv"))
+dir.create("output", showWarnings = FALSE)
+panel <- read_csv("data/clean/panel.csv", show_col_types = FALSE)
+
+# ---- Samples (same groups and rule in all three) -----------
+samples <- list(
+  A = panel,                          # all years
+  B = filter(panel, Year <= 2019),    # before COVID
+  C = filter(panel, Year != 2020))    # without 2020
+sample_label <- c(A = "A: all years", B = "B: before COVID (to 2019)", C = "C: without 2020")
+
+# Estimation data: usable score, enough tweets, from FIRST_YEAR on
+prep <- function(s) {
+  s |> filter(Year >= FIRST_YEAR, validtweets >= MIN_TWEETS, !is.na(stat)) |>
+    mutate(g = ifelse(treated == 1, first_cross_year, 0),
+           rel = ifelse(treated == 1, Year - first_cross_year, NA_real_))
+}
+
+# ---- Estimator 1: two-way fixed effects (TWFE) -------------
+# stat ~ post + state FE + year FE; SEs clustered by state; t critical value with G-1 df
+twfe_overall <- function(d) {
+  m  <- lm(stat ~ post + factor(FIPS) + factor(Year), data = d)
+  ct <- coeftest(m, vcov. = vcovCL(m, cluster = d$FIPS))
+  tq <- qt(0.975, n_distinct(d$FIPS) - 1)
+  tibble(est = ct["post", 1], lo = est - tq * ct["post", 2], hi = est + tq * ct["post", 2])
+}
+
+# Event-study version of TWFE (reference year = -1)
+twfe_event <- function(d) {
+  d <- d |> filter(treated == 0 | (rel >= EV_MIN & rel <= EV_MAX))
+  evs <- setdiff(EV_MIN:EV_MAX, -1)
+  evs <- evs[sapply(evs, function(e) any(d$treated == 1 & d$rel == e))]
+  nm <- paste0("ev_", ifelse(evs < 0, paste0("m", -evs), evs))
+  for (k in seq_along(evs)) d[[nm[k]]] <- as.integer(d$treated == 1 & d$rel == evs[k])
+  m  <- lm(as.formula(paste("stat ~", paste(nm, collapse = " + "), "+ factor(FIPS) + factor(Year)")), data = d)
+  ok <- !is.na(coef(m)[nm])
+  ct <- coeftest(m, vcov. = vcovCL(m, cluster = d$FIPS))
+  tq <- qt(0.975, n_distinct(d$FIPS) - 1)
+  tibble(e = evs[ok], est = ct[nm[ok], 1], lo = est - tq * ct[nm[ok], 2], hi = est + tq * ct[nm[ok], 2]) |>
+    bind_rows(tibble(e = -1, est = 0, lo = 0, hi = 0)) |> arrange(e)
+}
+
+# ---- Estimator 2: Callaway-Sant'Anna-style, never-treated controls ----
+# ATT(g,t) = change in score from year g-1 to year t for cohort g
+#            minus the same change for never-treated states.
+# Cohorts without a g-1 year in the sample are dropped.
+cs_core <- function(Y, g) {
+  yrs <- as.integer(colnames(Y)); ctrl <- which(g == 0); out <- list()
+  for (gg in sort(unique(g[g > 0]))) {
+    base <- as.character(gg - 1)
+    if (!base %in% colnames(Y)) next
+    tr <- which(g == gg)
+    for (t in yrs) {
+      if (t == gg - 1) next
+      dt <- Y[tr, as.character(t)] - Y[tr, base];     dt <- dt[!is.na(dt)]
+      dc <- Y[ctrl, as.character(t)] - Y[ctrl, base]; dc <- dc[!is.na(dc)]
+      if (length(dt) == 0 || length(dc) == 0) next
+      out[[length(out) + 1]] <- data.frame(g = gg, e = t - gg, att = mean(dt) - mean(dc), n = length(tr))
+    }
+  }
+  do.call(rbind, out)
+}
+cs_agg <- function(att) {
+  es <- att |> filter(e >= EV_MIN, e <= EV_MAX) |> group_by(e) |> summarise(est = weighted.mean(att, n), .groups = "drop")
+  co <- att |> filter(e >= 0) |> group_by(g) |> summarise(est = mean(att), n = first(n), .groups = "drop")
+  list(es = es, co = co, overall = weighted.mean(co$est, co$n))   # overall = average over cohorts, weighted by number of states
+}
+cs_run <- function(d) {
+  W <- d |> select(FIPS, Year, stat) |> pivot_wider(names_from = Year, values_from = stat) |>
+    left_join(distinct(d, FIPS, g), by = "FIPS")
+  g <- W$g; Y <- as.matrix(select(W, -FIPS, -g)); rownames(Y) <- W$FIPS
+  base  <- cs_agg(cs_core(Y, g))
+  boots <- lapply(seq_len(BOOT_REPS), function(b) {      # bootstrap: resample states within cohort / controls
+    idx <- unlist(lapply(split(seq_along(g), g), function(ix) ix[sample.int(length(ix), replace = TRUE)]))
+    cs_agg(cs_core(Y[idx, , drop = FALSE], g[idx]))
+  })
+  q  <- function(x) quantile(x, c(0.025, 0.975), na.rm = TRUE, names = FALSE)
+  ov <- sapply(boots, \(b) b$overall)
+  es <- base$es |> rowwise() |> mutate(
+    lo = q(sapply(boots, \(b) b$es$est[match(e, b$es$e)]))[1],
+    hi = q(sapply(boots, \(b) b$es$est[match(e, b$es$e)]))[2]) |> ungroup() |>
+    bind_rows(tibble(e = -1, est = 0, lo = 0, hi = 0)) |> arrange(e)
+  list(overall = tibble(est = base$overall, lo = q(ov)[1], hi = q(ov)[2]),
+       es = es, n_treated_used = sum(base$co$n),
+       dropped = setdiff(sort(unique(g[g > 0])), base$co$g))
+}
+
+# ---- Run everything ----------------------------------------
+set.seed(SEED)
+rows <- list(); es_rows <- list()
+for (s in names(samples)) {
+  d  <- prep(samples[[s]])
+  tw <- twfe_overall(d)
+  cs <- cs_run(d)
+  if (length(cs$dropped)) message("Sample ", s, ": C-S drops cohort(s) with no base year: ", paste(cs$dropped, collapse = ", "))
+  n_t <- n_distinct(d$FIPS[d$treated == 1]); n_c <- n_distinct(d$FIPS[d$treated == 0])
+  rows[[s]] <- bind_rows(
+    mutate(tw,         estimator = "TWFE",               n_treated_used = n_t),
+    mutate(cs$overall, estimator = "Callaway-Sant'Anna", n_treated_used = cs$n_treated_used)) |>
+    mutate(sample = sample_label[[s]], n_obs = nrow(d), n_states = n_distinct(d$FIPS), n_control = n_c)
+  es_rows[[s]] <- bind_rows(mutate(twfe_event(d), estimator = "TWFE"),
+                            mutate(cs$es,         estimator = "Callaway-Sant'Anna")) |> mutate(sample = sample_label[[s]])
+}
+tab <- bind_rows(rows) |> select(sample, estimator, est, lo, hi, n_obs, n_states, n_treated_used, n_control)
+write_csv(tab, "output/table1_headline.csv")
+write_csv(bind_rows(es_rows), "output/event_study_estimates.csv")
+
+# ---- Formatted table (what goes in the report) -------------
+f3 <- function(x) sprintf("%.3f", x)
+ci <- function(lo, hi) sprintf("[%.3f, %.3f]", lo, hi)
+pick <- function(est_name) tab |> filter(estimator == est_name)
+tw <- pick("TWFE"); cs <- pick("Callaway-Sant'Anna")
+out <- tibble(
+  ` `   = c("TWFE estimate", "  95% CI (clustered by state)", "Callaway-Sant'Anna estimate", "  95% CI (bootstrap)",
+            "Observations (state-years)", "Control states", "Treated states (TWFE / C-S)"),
+  A: all years   = NA_character_, B: before COVID (to 2019) = NA_character_, C: without 2020 = NA_character_)
+for (k in seq_len(nrow(tw))) {
+  out[[k + 1]] <- c(f3(tw$est[k]), ci(tw$lo[k], tw$hi[k]), f3(cs$est[k]), ci(cs$lo[k], cs$hi[k]),
+                    as.character(tw$n_obs[k]), as.character(tw$n_control[k]),
+                    paste0(tw$n_treated_used[k], " / ", cs$n_treated_used[k]))
+}
+write_csv(out, "output/table1_headline_formatted.csv")
+cat("\nTable 1. Effect of a state's minimum wage going above $7.25 on the job satisfaction score\n")
+print(as.data.frame(out), row.names = FALSE)
+
+# ---- Numbers quoted in the write-up ------------------------
+a <- prep(samples$A)
+a <- a |> group_by(Year) |> mutate(dm = stat - mean(stat)) |> ungroup()
+notes <- tibble(
+  item  = c("SD of score across states within a year (all treated + control)", "Mean score, control states",
+            "Observations, sample A", "States, sample A"),
+  value = c(sd(a$dm), mean(a$stat[a$treated == 0]), nrow(a), n_distinct(a$FIPS)))
+write_csv(notes, "output/numbers_for_writeup.csv")
+print(notes)
+pre <- bind_rows(es_rows) |> filter(sample == sample_label[["A"]], e < 0) |> arrange(estimator, e)
+cat("\nPre-period estimates, sample A (check of parallel trends):\n"); print(as.data.frame(pre), row.names = FALSE)
